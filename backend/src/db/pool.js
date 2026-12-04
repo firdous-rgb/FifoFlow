@@ -1,5 +1,5 @@
 import pg from 'pg';
-import { env } from '../config/env.js';
+import { env, resolveDbSsl } from '../config/env.js';
 
 const { Pool } = pg;
 
@@ -12,8 +12,10 @@ function buildPoolConfig() {
     );
   }
 
-  const useSsl =
-    env.dbSsl || env.databaseUrl.toLowerCase().includes('sslmode=require');
+  const useSsl = resolveDbSsl({
+    databaseUrl: env.databaseUrl,
+    dbSslEnv: process.env.DB_SSL,
+  });
 
   return {
     connectionString: env.databaseUrl,
@@ -79,4 +81,3 @@ export async function closePool() {
     poolInstance = null;
   }
 }
-

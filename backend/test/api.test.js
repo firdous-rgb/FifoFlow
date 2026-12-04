@@ -344,5 +344,43 @@ describe('REST API & Basic Auth', () => {
     assert.equal(salesLedgerBody.events[0].total_cost, 1075);
     assert.equal(salesLedgerBody.events[0].allocations.length, 2);
   });
+
+  test('returns 503 DB_SCHEMA_NOT_READY when schema is initializing instead of 500 relation does not exist', async () => {
+    await new Promise((resolve) => ctx.server.close(resolve));
+
+    const { createApp: buildApp } = await import('../src/app.js');
+    const app = buildApp({
+      dbHealthCheck: async () => ({ server_time: '2026-12-04T08:00:00.000Z' }),
+      dbSchemaStatusProvider: () => ({
+        ready: false,
+        status: 'initializing',
+        error: null,
+      }),
+      basicAuthOptions: { username: TEST_USER, password: TEST_PASS },
+    });
+
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address();
+    const url = `http://127.0.0.1:${port}`;
+
+    try {
+      const healthRes = await fetch(`${url}/health`);
+      assert.equal(healthRes.status, 503);
+      const healthBody = await healthRes.json();
+      assert.equal(healthBody.status, 'degraded');
+      assert.equal(healthBody.schema, 'initializing');
+
+      const stockRes = await fetch(`${url}/api/stock`, {
+        headers: { Authorization: AUTH_HEADER },
+      });
+      assert.equal(stockRes.status, 503);
+      const stockBody = await stockRes.json();
+      assert.equal(stockBody.code, 'DB_SCHEMA_NOT_READY');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 

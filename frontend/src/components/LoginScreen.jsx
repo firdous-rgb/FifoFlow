@@ -79,7 +79,11 @@ export default function LoginScreen({ onLoginSuccess, initialError = '' }) {
               {health.status === 'ok'
                 ? `Backend online · PostgreSQL ${health.database}`
                 : health.status === 'degraded'
-                ? `Backend degraded · Database ${health.database}`
+                ? `Backend degraded · DB ${health.database}${
+                    health.schema && health.schema !== 'ready'
+                      ? ` (schema ${health.schema})`
+                      : ''
+                  }`
                 : 'Backend API currently unreachable'}
             </span>
           </div>
