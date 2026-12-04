@@ -1,0 +1,25 @@
+{
+  "name": "fifoflow-backend",
+  "version": "1.0.0",
+  "description": "FifoFlow backend API and Kafka consumer for FIFO inventory management",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "db:init": "node src/db/init.js",
+    "kafka:verify": "node src/scripts/verifyKafka.js",
+    "simulate:kafka": "node src/scripts/simulateKafka.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.13.3"
+  },
+  "devDependencies": {
+    "pg-mem": "^3.0.14"
+  }
+}
