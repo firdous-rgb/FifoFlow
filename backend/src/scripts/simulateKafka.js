@@ -1,5 +1,5 @@
 import { env } from '../config/env.js';
-import { publishEventsToKafka } from '../kafka/client.js';
+import { createKafkaClient, publishEventsToKafka } from '../kafka/client.js';
 import { generateSimulationEvents } from '../services/eventIngestionService.js';
 
 function parseArgs(argv) {
@@ -84,18 +84,24 @@ async function main() {
     `[simulator] Publishing ${events.length} events to Kafka topic "${env.kafkaTopic}" on [${brokers.join(', ')}]...`
   );
 
-  await publishEventsToKafka(events, {
-    topic: env.kafkaTopic,
-    delayMs: options.delayMs,
-    kafkaOptions: { brokers },
-    onPublish: (event, idx, total) => {
-      console.log(
-        `[${idx + 1}/${total}] Published ${event.event_type.toUpperCase()} ${event.product_id} qty=${event.quantity}${
-          event.unit_price !== undefined ? ` @$${event.unit_price}` : ''
-        } (event_id=${event.event_id})`
-      );
-    },
-  });
+  const producer = createKafkaClient({ brokers }).producer({ idempotent: true, maxInFlightRequests: 1 });
+  await producer.connect();
+  try {
+    await publishEventsToKafka(events, {
+      topic: env.kafkaTopic,
+      delayMs: options.delayMs,
+      producer,
+      onPublish: (event, idx, total) => {
+        console.log(
+          `[${idx + 1}/${total}] Published ${event.event_type.toUpperCase()} ${event.product_id} qty=${event.quantity}${
+            event.unit_price !== undefined ? ` @$${event.unit_price}` : ''
+          } (event_id=${event.event_id})`
+        );
+      },
+    });
+  } finally {
+    await producer.disconnect();
+  }
 
   console.log('[simulator] All Kafka events published successfully.');
 }

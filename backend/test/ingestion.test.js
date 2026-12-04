@@ -10,6 +10,7 @@ import {
   generateSimulationEvents,
 } from '../src/services/eventIngestionService.js';
 import { createKafkaMessageHandler } from '../src/kafka/consumer.js';
+import { createRejectedEventsService } from '../src/services/rejectedEventsService.js';
 import { ValidationError } from '../src/errors/inventoryErrors.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,7 +44,10 @@ async function createServiceContext() {
   });
 
   const ingestionService = createEventIngestionService(fifoService);
-  return { fifoService, ingestionService };
+  const rejectedEventsService = createRejectedEventsService({
+    query: (text, params) => pool.query(text, params),
+  });
+  return { fifoService, ingestionService, rejectedEventsService };
 }
 
 describe('eventIngestionService and kafka message handler', () => {
@@ -93,8 +97,10 @@ describe('eventIngestionService and kafka message handler', () => {
   });
 
   test('kafka message handler handles valid messages, fallback idempotency, bad JSON, and insufficient stock cleanly', async () => {
-    const { ingestionService, fifoService } = ctx;
-    const handleMessage = createKafkaMessageHandler(ingestionService);
+    const { ingestionService, fifoService, rejectedEventsService } = ctx;
+    const handleMessage = createKafkaMessageHandler(ingestionService, {
+      rejectedEvents: rejectedEventsService,
+    });
 
     // 1. Purchase without explicit event_id uses deterministic topic/partition/offset fallback
     const msg1 = {

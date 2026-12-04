@@ -74,46 +74,72 @@ export async function verifyKafkaTopicAccess({
   }
 }
 
+let sharedProducer = null;
+let sharedProducerConnecting = null;
+
+/**
+ * Lazily creates and connects ONE idempotent producer per process (connecting per request is
+ * slow and leaks sockets under load). Idempotence + a single in-flight request guarantees no
+ * duplicates and preserved ordering on broker-side retries.
+ */
+export async function getSharedProducer({ kafkaOptions = {} } = {}) {
+  if (sharedProducer) return sharedProducer;
+  if (!sharedProducerConnecting) {
+    const producer = createKafkaClient(kafkaOptions).producer({
+      createPartitioner: Partitioners.DefaultPartitioner,
+      idempotent: true,
+      maxInFlightRequests: 1,
+    });
+    sharedProducerConnecting = producer
+      .connect()
+      .then(() => {
+        sharedProducer = producer;
+        producer.on(producer.events.DISCONNECT, () => {
+          if (sharedProducer === producer) sharedProducer = null;
+        });
+        return producer;
+      })
+      .finally(() => {
+        sharedProducerConnecting = null;
+      });
+  }
+  return sharedProducerConnecting;
+}
+
+export async function disconnectSharedProducer() {
+  const producer = sharedProducer;
+  sharedProducer = null;
+  if (producer) await producer.disconnect().catch(() => {});
+}
+
+function toMessage(event) {
+  return {
+    key: String(event.product_id ?? event.productId ?? ''),
+    value: JSON.stringify(event),
+  };
+}
+
 /**
  * Publishes an array of inventory events to Kafka, keyed by product_id to preserve per-SKU order.
+ * Uses the shared producer unless a dedicated `producer` is supplied (e.g. by CLI scripts).
  */
 export async function publishEventsToKafka(
   events,
-  {
-    topic = env.kafkaTopic,
-    delayMs = 0,
-    kafkaOptions = {},
-    onPublish = null,
-  } = {}
+  { topic = env.kafkaTopic, delayMs = 0, producer = null, onPublish = null } = {}
 ) {
-  const kafka = createKafkaClient(kafkaOptions);
-  const producer = kafka.producer({
-    createPartitioner: Partitioners.DefaultPartitioner,
-  });
+  const activeProducer = producer || (await getSharedProducer());
 
-  await producer.connect();
-  try {
-    for (let i = 0; i < events.length; i += 1) {
-      const event = events[i];
-      await producer.send({
-        topic,
-        messages: [
-          {
-            key: String(event.product_id ?? event.productId ?? ''),
-            value: JSON.stringify(event),
-          },
-        ],
-      });
+  if (delayMs <= 0 && typeof onPublish !== 'function') {
+    // One batched request: same-key messages keep their relative order within the partition.
+    await activeProducer.send({ topic, messages: events.map(toMessage) });
+    return;
+  }
 
-      if (typeof onPublish === 'function') {
-        onPublish(event, i, events.length);
-      }
-
-      if (delayMs > 0 && i < events.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
+  for (let i = 0; i < events.length; i += 1) {
+    await activeProducer.send({ topic, messages: [toMessage(events[i])] });
+    if (typeof onPublish === 'function') onPublish(events[i], i, events.length);
+    if (delayMs > 0 && i < events.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-  } finally {
-    await producer.disconnect();
   }
 }

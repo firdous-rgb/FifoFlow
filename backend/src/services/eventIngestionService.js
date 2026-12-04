@@ -1,12 +1,23 @@
 import crypto from 'node:crypto';
 import * as defaultFifoService from './fifoService.js';
 import { ValidationError } from '../errors/inventoryErrors.js';
+import { inventoryEventBus } from '../events/inventoryEventBus.js';
+
+/** Random selling price = latest purchase cost of the SKU plus a 15-40% markup, 2 dp. */
+function withMarkup(cost, random = Math.random) {
+  const markup = 1.15 + random() * 0.25;
+  return Math.round(cost * markup * 100) / 100;
+}
 
 /**
  * Generates 5 to 10 realistic chronological purchase and FIFO sale events.
  * Every prefix of length 5..10 guarantees purchases precede sales with sufficient stock.
  */
-export function generateSimulationEvents({ count = 8, runId = crypto.randomUUID().slice(0, 8) } = {}) {
+export function generateSimulationEvents({
+  count = 8,
+  runId = crypto.randomUUID().slice(0, 8),
+  random = Math.random,
+} = {}) {
   const clampedCount = Math.min(Math.max(Number.parseInt(count, 10) || 8, 5), 10);
   const baseMs = Date.now();
 
@@ -75,19 +86,39 @@ export function generateSimulationEvents({ count = 8, runId = crypto.randomUUID(
     },
   ];
 
-  return template.slice(0, clampedCount).map((item, idx) => ({
-    event_id: `sim-${runId}-${String(idx + 1).padStart(2, '0')}`,
-    ...item,
-    timestamp: new Date(baseMs + idx * 1000).toISOString(),
-  }));
+  const lastCost = new Map();
+  return template.slice(0, clampedCount).map((item, idx) => {
+    const event = {
+      event_id: `sim-${runId}-${String(idx + 1).padStart(2, '0')}`,
+      ...item,
+      timestamp: new Date(baseMs + idx * 1000).toISOString(),
+    };
+    if (item.event_type === 'purchase') {
+      lastCost.set(item.product_id, item.unit_price);
+    } else {
+      event.unit_price = withMarkup(lastCost.get(item.product_id), random);
+    }
+    return event;
+  });
 }
 
 /**
  * Creates an ingestion handler that normalizes Kafka/HTTP event payloads
  * and dispatches them to the FIFO inventory service.
  */
-export function createEventIngestionService(fifoService = defaultFifoService) {
-  async function ingestInventoryEvent(payload, { fallbackEventId = null } = {}) {
+export function createEventIngestionService(
+  fifoService = defaultFifoService,
+  { eventBus = inventoryEventBus } = {}
+) {
+  async function ingestInventoryEvent(payload, { fallbackEventId = null, notify = true } = {}) {
+    const result = await applyEvent(payload, fallbackEventId);
+    if (notify && !result.alreadyProcessed) {
+      eventBus.publish({ type: result.eventType, productId: result.ledgerEvent?.productId });
+    }
+    return result;
+  }
+
+  async function applyEvent(payload, fallbackEventId) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       throw new ValidationError('Event payload must be a JSON object');
     }
@@ -120,11 +151,13 @@ export function createEventIngestionService(fifoService = defaultFifoService) {
     }
 
     if (eventType === 'sale') {
+      // For sales, unit_price is the optional selling price per unit (revenue = qty * unit_price).
       const result = await fifoService.recordSale({
         productId,
         quantity,
         timestamp,
         eventId,
+        salePrice: unitPrice ?? payload.sale_unit_price,
       });
       return { eventType: 'sale', ...result };
     }

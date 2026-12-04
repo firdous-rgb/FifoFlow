@@ -10,16 +10,29 @@
     "db:init": "node src/db/init.js",
     "kafka:verify": "node src/scripts/verifyKafka.js",
     "simulate:kafka": "node src/scripts/simulateKafka.js",
-    "test": "node --test test/*.test.js"
+    "test": "DATABASE_URL= node --test test/*.test.js",
+    "test:integration": "node --test --test-concurrency=1 test/integration.pg.test.js",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
+    "helmet": "^8.3.0",
     "kafkajs": "^2.2.4",
-    "pg": "^8.13.3"
+    "pg": "^8.13.3",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "swagger-ui-express": "^5.0.1"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "pg-mem": "^3.0.14"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

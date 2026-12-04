@@ -1,6 +1,30 @@
 const SCALE_DIGITS = 4;
 const SCALE_FACTOR = 10n ** BigInt(SCALE_DIGITS);
 
+/** Largest value storable in NUMERIC(14, 4): 9,999,999,999.9999 (as a 10^4-scaled BigInt). */
+export const MAX_SCALED_AMOUNT = 10n ** 14n - 1n;
+/** Guards against pathological inputs such as "1e999999999" expanding into gigabytes of zeros. */
+const MAX_EXPONENT_MAGNITUDE = 40;
+const MAX_AMOUNT_STRING_LENGTH = 64;
+
+/**
+ * Thrown when an amount is syntactically valid but outside the supported range.
+ */
+export class AmountRangeError extends RangeError {
+  constructor(message) {
+    super(message);
+    this.name = 'AmountRangeError';
+  }
+}
+
+/**
+ * Returns true when a 10^4-scaled amount fits in NUMERIC(14, 4).
+ */
+export function isWithinNumericBounds(scaled) {
+  const abs = scaled < 0n ? -scaled : scaled;
+  return abs <= MAX_SCALED_AMOUNT;
+}
+
 /**
  * Expands scientific notation (e.g. "1e-4") into a plain decimal string.
  */
@@ -10,6 +34,9 @@ function expandScientificNotation(raw) {
 
   const [, sign, intPart, fracPart = '', expStr] = match;
   const exp = Number.parseInt(expStr, 10);
+  if (!Number.isFinite(exp) || Math.abs(exp) > MAX_EXPONENT_MAGNITUDE) {
+    throw new AmountRangeError(`Amount exponent out of supported range: "${raw}"`);
+  }
   const digits = intPart + fracPart;
   const decimalPos = intPart.length + exp;
 
@@ -39,6 +66,9 @@ export function toScaledAmount(value) {
     str = expandScientificNotation(value.toString());
   } else if (typeof value === 'string') {
     const trimmed = value.trim();
+    if (trimmed.length > MAX_AMOUNT_STRING_LENGTH) {
+      throw new AmountRangeError('Amount string is too long');
+    }
     if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
       throw new Error(`Invalid numeric amount: "${value}"`);
     }

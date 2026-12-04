@@ -1,101 +1,104 @@
 import { env } from '../config/env.js';
-import { InsufficientStockError, ValidationError } from '../errors/inventoryErrors.js';
+import { isDomainError, toDomainError } from '../errors/inventoryErrors.js';
+import { logger as rootLogger } from '../lib/logger.js';
 import * as defaultIngestionService from '../services/eventIngestionService.js';
+import { rejectedEventsService as defaultRejectedEvents } from '../services/rejectedEventsService.js';
 import { createKafkaClient } from './client.js';
+
+const log = rootLogger.child({ component: 'kafka-consumer' });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Creates a resilient Kafka message handler for the inventory-events topic.
- * Invalid payloads and InsufficientStockError are logged cleanly without crashing the consumer.
+ *
+ * - Poison messages (empty / malformed JSON) and deterministic domain failures (validation,
+ *   insufficient stock, idempotency conflict) are written to `rejected_events` (dead letter) and
+ *   acknowledged, so one bad message never blocks its partition.
+ * - Unexpected (possibly transient) failures are retried in-process with exponential backoff up
+ *   to `maxAttempts`, then dead-lettered as PROCESSING_FAILED.
+ * - If even the dead-letter write fails (e.g. database down) the error is re-thrown so the
+ *   offset is NOT committed and KafkaJS redelivers later: no message is silently lost.
  */
-export function createKafkaMessageHandler(ingestionService = defaultIngestionService) {
+export function createKafkaMessageHandler(
+  ingestionService = defaultIngestionService,
+  {
+    rejectedEvents = defaultRejectedEvents,
+    maxAttempts = env.kafkaMaxProcessingAttempts,
+    backoffMs = env.kafkaRetryBackoffMs,
+    wait = sleep,
+  } = {}
+) {
   return async function handleKafkaMessage({ topic, partition, message }) {
     const rawValue = message?.value ? message.value.toString('utf8') : '';
     const offset = message?.offset ?? 'unknown';
+    const kafka = { topic, partition, offset };
+    const ctx = { topic, partition, offset };
+
+    async function deadLetter({ payload = null, rawPayload = null, errorCode, errorMessage }) {
+      await rejectedEvents.record(
+        { source: 'kafka', payload, rawPayload, errorCode, errorMessage, kafka },
+        { throwOnError: true }
+      );
+    }
 
     if (!rawValue.trim()) {
-      console.warn(
-        JSON.stringify({
-          level: 'warn',
-          component: 'kafka-consumer',
-          message: 'Skipping empty Kafka message',
-          topic,
-          partition,
-          offset,
-        })
-      );
-      return { status: 'skipped', reason: 'empty_message' };
+      log.warn(ctx, 'Dead-lettering empty Kafka message');
+      await deadLetter({ rawPayload: '', errorCode: 'EMPTY_MESSAGE', errorMessage: 'Kafka message had no value' });
+      return { status: 'rejected', reason: 'empty_message' };
     }
 
     let payload;
     try {
       payload = JSON.parse(rawValue);
     } catch (parseErr) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          component: 'kafka-consumer',
-          message: 'Invalid JSON payload in Kafka message',
-          topic,
-          partition,
-          offset,
-          error: parseErr.message,
-        })
-      );
+      log.error({ ...ctx, err: { message: parseErr.message } }, 'Invalid JSON payload in Kafka message');
+      await deadLetter({ rawPayload: rawValue, errorCode: 'INVALID_JSON', errorMessage: parseErr.message });
       return { status: 'rejected', reason: 'invalid_json' };
     }
 
     const fallbackEventId = `kafka:${topic}:${partition}:${offset}`;
+    const productId = payload?.product_id ?? payload?.productId;
 
-    try {
-      const result = await ingestionService.ingestInventoryEvent(payload, { fallbackEventId });
-      console.log(
-        JSON.stringify({
-          level: 'info',
-          component: 'kafka-consumer',
-          message: result.alreadyProcessed
-            ? 'Skipped duplicate inventory event'
-            : 'Processed inventory event',
-          eventType: result.eventType,
-          productId: payload.product_id ?? payload.productId,
-          eventId: result.ledgerEvent?.eventId ?? fallbackEventId,
-          alreadyProcessed: result.alreadyProcessed,
-          topic,
-          partition,
-          offset,
-        })
-      );
-      return { status: 'processed', result };
-    } catch (error) {
-      if (error instanceof ValidationError || error instanceof InsufficientStockError) {
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            component: 'kafka-consumer',
-            message: 'Domain error processing inventory event',
-            errorCode: error.code,
-            error: error.message,
-            productId: payload.product_id ?? payload.productId,
-            topic,
-            partition,
-            offset,
-          })
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const result = await ingestionService.ingestInventoryEvent(payload, { fallbackEventId });
+        log.info(
+          {
+            ...ctx,
+            eventType: result.eventType,
+            productId,
+            eventId: result.ledgerEvent?.eventId ?? fallbackEventId,
+            alreadyProcessed: result.alreadyProcessed,
+            attempt,
+          },
+          result.alreadyProcessed ? 'Skipped duplicate inventory event' : 'Processed inventory event'
         );
-        return { status: 'rejected', reason: error.code, error: error.message };
-      }
+        return { status: 'processed', result };
+      } catch (rawError) {
+        const error = toDomainError(rawError);
+        if (isDomainError(error)) {
+          log.warn({ ...ctx, productId, errorCode: error.code, err: { message: error.message } }, 'Domain error; dead-lettering event');
+          await deadLetter({ payload, errorCode: error.code, errorMessage: error.message });
+          return { status: 'rejected', reason: error.code, error: error.message };
+        }
 
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          component: 'kafka-consumer',
-          message: 'Unexpected error processing inventory event',
-          error: error.message,
-          topic,
-          partition,
-          offset,
-        })
-      );
-      throw error;
+        log.error(
+          { ...ctx, attempt, maxAttempts, err: { message: error.message, code: error.code } },
+          'Unexpected error processing inventory event'
+        );
+        if (attempt >= maxAttempts) {
+          await deadLetter({
+            payload,
+            errorCode: 'PROCESSING_FAILED',
+            errorMessage: `Failed after ${maxAttempts} attempts: ${error.message}`,
+          });
+          return { status: 'dead_lettered', reason: 'PROCESSING_FAILED', error: error.message };
+        }
+        await wait(backoffMs * 2 ** (attempt - 1));
+      }
     }
+    /* c8 ignore next */
+    return { status: 'dead_lettered', reason: 'PROCESSING_FAILED' };
   };
 }
 
@@ -105,12 +108,11 @@ export function createKafkaMessageHandler(ingestionService = defaultIngestionSer
  */
 export function startKafkaConsumer({
   ingestionService = defaultIngestionService,
+  rejectedEvents = defaultRejectedEvents,
   retryIntervalMs = 10000,
 } = {}) {
   if (!env.kafkaEnabled || env.kafkaBrokers.length === 0) {
-    console.log(
-      '[kafka] Consumer disabled (set KAFKA_ENABLED=true and KAFKA_BROKERS to enable).'
-    );
+    log.info('Consumer disabled (set KAFKA_ENABLED=true and KAFKA_BROKERS to enable)');
     return {
       isEnabled: () => false,
       isConnected: () => false,
@@ -123,7 +125,7 @@ export function startKafkaConsumer({
   let retryTimer = null;
   let consumer = null;
 
-  const handleMessage = createKafkaMessageHandler(ingestionService);
+  const handleMessage = createKafkaMessageHandler(ingestionService, { rejectedEvents });
 
   async function connectAndRun() {
     if (stopped) return;
@@ -134,9 +136,7 @@ export function startKafkaConsumer({
 
       consumer.on(consumer.events.GROUP_JOIN, () => {
         connected = true;
-        console.log(
-          `[kafka] Consumer joined group "${env.kafkaGroupId}" on topic "${env.kafkaTopic}".`
-        );
+        log.info({ groupId: env.kafkaGroupId, topic: env.kafkaTopic }, 'Consumer joined group');
       });
 
       consumer.on(consumer.events.DISCONNECT, () => {
@@ -145,7 +145,7 @@ export function startKafkaConsumer({
 
       consumer.on(consumer.events.CRASH, async ({ payload }) => {
         connected = false;
-        console.error('[kafka] Consumer crashed:', payload?.error?.message || 'unknown error');
+        log.error({ err: { message: payload?.error?.message || 'unknown error' } }, 'Consumer crashed');
         await consumer?.disconnect().catch(() => {});
         scheduleReconnect();
       });
@@ -153,9 +153,7 @@ export function startKafkaConsumer({
       await consumer.connect();
       await consumer.subscribe({ topic: env.kafkaTopic, fromBeginning: true });
 
-      console.log(
-        `[kafka] Consumer connected to [${env.kafkaBrokers.join(', ')}], joining group "${env.kafkaGroupId}" for "${env.kafkaTopic}"...`
-      );
+      log.info({ brokers: env.kafkaBrokers, groupId: env.kafkaGroupId, topic: env.kafkaTopic }, 'Consumer connected');
 
       await consumer.run({
         eachMessage: async (messageContext) => {
@@ -164,9 +162,7 @@ export function startKafkaConsumer({
       });
     } catch (error) {
       connected = false;
-      console.error(
-        `[kafka] Consumer connection/run error: ${error.message}. Retrying in ${retryIntervalMs / 1000}s...`
-      );
+      log.error({ err: { message: error.message }, retryInMs: retryIntervalMs }, 'Consumer connection/run error');
       await consumer?.disconnect().catch(() => {});
       scheduleReconnect();
     }
@@ -197,7 +193,7 @@ export function startKafkaConsumer({
         try {
           await consumer.disconnect();
         } catch (err) {
-          console.error('[kafka] Error disconnecting consumer:', err.message);
+          log.error({ err: { message: err.message } }, 'Error disconnecting consumer');
         }
         connected = false;
       }

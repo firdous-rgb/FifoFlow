@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { logger } from '../lib/logger.js';
 import { closePool, query as defaultQuery, withTransaction } from './pool.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -13,7 +14,11 @@ export const REQUIRED_TABLES = [
   'sales',
   'sale_batch_allocations',
   'ledger_events',
+  'rejected_events',
 ];
+
+/** Arbitrary constant key so concurrent replicas serialise schema migration. */
+export const SCHEMA_ADVISORY_LOCK_KEY = 4_177_310_042;
 
 /**
  * Checks whether all required FifoFlow tables exist in the public schema.
@@ -40,9 +45,12 @@ export async function verifyRequiredTables(executor = { query: defaultQuery }) {
  * Safe to run repeatedly on every boot: uses CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS
  * and never deletes existing data.
  */
-export async function initDatabase() {
+export async function initDatabase({ transaction = withTransaction } = {}) {
   const schemaSql = await fs.readFile(SCHEMA_PATH, 'utf8');
-  return withTransaction(async (client) => {
+  return transaction(async (client) => {
+    // Transaction-scoped advisory lock: only one instance applies DDL at a time and the
+    // lock is released automatically on COMMIT/ROLLBACK (even if the process dies).
+    await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_ADVISORY_LOCK_KEY]);
     await client.query(schemaSql);
     const verification = await verifyRequiredTables(client);
     if (!verification.ok) {
@@ -65,9 +73,7 @@ export async function ensureDatabaseReady({ maxAttempts = 5, retryDelayMs = 2000
       return verification;
     } catch (error) {
       lastError = error;
-      console.error(
-        `[db:init] Attempt ${attempt}/${maxAttempts} failed: ${error.message}`
-      );
+      logger.error({ attempt, maxAttempts, err: { message: error.message } }, 'Schema init attempt failed');
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
       }
@@ -82,12 +88,10 @@ const isDirectExecution =
 if (isDirectExecution) {
   initDatabase()
     .then((verification) => {
-      console.log(
-        `[db:init] PostgreSQL schema initialized successfully. Verified tables: ${verification.existingTables.join(', ')}.`
-      );
+      logger.info({ tables: verification.existingTables }, 'PostgreSQL schema initialized');
     })
     .catch((err) => {
-      console.error('[db:init] Failed to initialize database schema:', err.message);
+      logger.error({ err: { message: err.message } }, 'Failed to initialize database schema');
       process.exitCode = 1;
     })
     .finally(async () => {

@@ -78,3 +78,37 @@ CREATE INDEX IF NOT EXISTS idx_ledger_events_timeline
 CREATE INDEX IF NOT EXISTS idx_ledger_events_product_timeline
     ON ledger_events (product_id, event_timestamp DESC, id DESC);
 
+-- ---------------------------------------------------------------------------
+-- Additive migrations (idempotent; safe on existing databases)
+-- ---------------------------------------------------------------------------
+
+-- Sale revenue: optional selling price per unit and the resulting revenue.
+-- (Non-negativity is enforced by application validation; pg-mem cannot parse inline CHECKs in ADD COLUMN.)
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS sale_unit_price NUMERIC(14, 4);
+ALTER TABLE sales ADD COLUMN IF NOT EXISTS revenue NUMERIC(14, 4);
+
+-- Idempotency: SHA-256 of the canonical event payload stored alongside its event_id so a
+-- reused event_id with a different payload can be rejected (409) instead of silently ignored.
+ALTER TABLE ledger_events ADD COLUMN IF NOT EXISTS payload_hash VARCHAR(64);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_events_sale ON ledger_events (sale_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_events_batch ON ledger_events (batch_id);
+
+-- 6. Dead-letter store for events rejected by HTTP or Kafka ingestion
+CREATE TABLE IF NOT EXISTS rejected_events (
+    id BIGSERIAL PRIMARY KEY,
+    source VARCHAR(16) NOT NULL CHECK (source IN ('http', 'kafka')),
+    event_id VARCHAR(128),
+    product_id VARCHAR(64),
+    payload JSONB,
+    raw_payload TEXT,
+    error_code VARCHAR(64) NOT NULL,
+    error_message TEXT NOT NULL,
+    kafka_topic VARCHAR(255),
+    kafka_partition INTEGER,
+    kafka_offset VARCHAR(32),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rejected_events_created
+    ON rejected_events (created_at DESC, id DESC);

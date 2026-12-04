@@ -1,11 +1,12 @@
 import pg from 'pg';
 import { env, resolveDbSsl } from '../config/env.js';
+import { logger } from '../lib/logger.js';
 
 const { Pool } = pg;
 
 let poolInstance = null;
 
-function buildPoolConfig() {
+export function buildPoolConfig() {
   if (!env.databaseUrl) {
     throw new Error(
       'DATABASE_URL environment variable is not set. Copy .env.example to .env and configure DATABASE_URL.'
@@ -22,7 +23,7 @@ function buildPoolConfig() {
     max: env.dbPoolMax,
     idleTimeoutMillis: env.dbIdleTimeoutMs,
     connectionTimeoutMillis: env.dbConnectionTimeoutMs,
-    ssl: useSsl ? { rejectUnauthorized: false } : false,
+    ssl: useSsl ? { rejectUnauthorized: env.dbSslRejectUnauthorized } : false,
   };
 }
 
@@ -33,7 +34,7 @@ export function getPool() {
   if (!poolInstance) {
     poolInstance = new Pool(buildPoolConfig());
     poolInstance.on('error', (err) => {
-      console.error('[db] Unexpected idle PostgreSQL client error:', err.message);
+      logger.error({ err: { message: err.message, code: err.code } }, 'Unexpected idle PostgreSQL client error');
     });
   }
   return poolInstance;
@@ -49,18 +50,30 @@ export async function query(text, params = []) {
 /**
  * Runs a callback inside a PostgreSQL transaction (BEGIN / COMMIT / ROLLBACK).
  */
-export async function withTransaction(callback) {
-  const client = await getPool().connect();
+export async function withTransaction(callback, pool = getPool()) {
+  const client = await pool.connect();
+  // When ROLLBACK itself fails the connection is in an unknown state: pass the error to
+  // release() so pg destroys the client instead of returning it to the pool.
+  let brokenClientError;
   try {
     await client.query('BEGIN');
     const result = await callback(client);
     await client.query('COMMIT');
     return result;
   } catch (error) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      brokenClientError = rollbackError;
+      logger.error(
+        { err: { message: rollbackError.message, code: rollbackError.code } },
+        'ROLLBACK failed; discarding PostgreSQL client'
+      );
+    }
+    // Always surface the original failure, never the rollback error.
     throw error;
   } finally {
-    client.release();
+    client.release(brokenClientError);
   }
 }
 

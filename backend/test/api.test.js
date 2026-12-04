@@ -7,6 +7,7 @@ import { newDb } from 'pg-mem';
 import { createApp } from '../src/app.js';
 import { createFifoService } from '../src/services/fifoService.js';
 import { createEventIngestionService } from '../src/services/eventIngestionService.js';
+import { createRejectedEventsService } from '../src/services/rejectedEventsService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +44,9 @@ async function startTestServer(routerOverrides = {}) {
   });
 
   const ingestionService = createEventIngestionService(fifoService);
+  const rejectedEventsService = createRejectedEventsService({
+    query: (text, params) => pool.query(text, params),
+  });
 
   const app = createApp({
     dbHealthCheck: async () => ({ server_time: '2026-12-03T12:00:00.000Z' }),
@@ -51,6 +55,7 @@ async function startTestServer(routerOverrides = {}) {
     inventoryRouterOptions: {
       fifoService,
       ingestionService,
+      rejectedEventsService,
       isKafkaEnabled: () => false,
       ...routerOverrides,
     },

@@ -1,13 +1,18 @@
 import { Router } from 'express';
 import { env } from '../config/env.js';
-import { InsufficientStockError, ValidationError } from '../errors/inventoryErrors.js';
+import { NotFoundError, ValidationError, isDomainError, toDomainError } from '../errors/inventoryErrors.js';
+import { inventoryEventBus } from '../events/inventoryEventBus.js';
 import { publishEventsToKafka } from '../kafka/client.js';
 import * as defaultFifoService from '../services/fifoService.js';
 import {
   createEventIngestionService,
   generateSimulationEvents,
 } from '../services/eventIngestionService.js';
+import { rejectedEventsService as defaultRejectedEvents } from '../services/rejectedEventsService.js';
 import { formatScaledAmount, scaledToNumber, toScaledAmount } from '../utils/money.js';
+
+const SSE_PING_INTERVAL_MS = 25_000;
+const MAX_SSE_CLIENTS = 200;
 
 function formatStockItem(item) {
   return {
@@ -48,27 +53,45 @@ function formatLedgerEntry(entry, allocations = []) {
   };
 
   if (entry.eventType === 'sale') {
+    formatted.sale_unit_price = entry.saleUnitPrice ?? null;
+    formatted.revenue = entry.revenue ?? null;
+    formatted.gross_profit = entry.grossProfit ?? null;
     formatted.allocations = allocations.map(formatAllocation);
   }
 
   return formatted;
 }
 
+function readIdempotencyKey(req) {
+  const header = req.get('Idempotency-Key');
+  if (header === undefined) return null;
+  const key = header.trim();
+  if (!key || key.length > 128) {
+    throw new ValidationError('Idempotency-Key header must be 1-128 characters', {
+      field: 'Idempotency-Key',
+    });
+  }
+  return key;
+}
+
 /**
- * Creates the Express router for inventory stock, ledger, ingestion, and simulation endpoints.
+ * Creates the Express router for inventory stock, ledger, ingestion, analytics and simulation endpoints.
  */
 export function createInventoryRouter({
   fifoService = defaultFifoService,
   ingestionService = createEventIngestionService(fifoService),
+  rejectedEventsService = defaultRejectedEvents,
+  eventBus = inventoryEventBus,
   kafkaPublisher = publishEventsToKafka,
   isKafkaEnabled = () => env.kafkaEnabled && env.kafkaBrokers.length > 0,
   kafkaTopic = env.kafkaTopic,
+  ssePingIntervalMs = SSE_PING_INTERVAL_MS,
 } = {}) {
   const router = Router();
 
   /**
    * GET /api/stock
-   * Returns Product Stock Overview with current quantities, total FIFO inventory cost, and avg unit cost.
+   * Product Stock Overview with current quantities, total FIFO inventory cost, and avg unit cost.
    */
   router.get('/stock', async (req, res, next) => {
     try {
@@ -100,40 +123,33 @@ export function createInventoryRouter({
 
   /**
    * GET /api/ledger
-   * Returns chronological purchase & FIFO sale ledger entries, including batch allocations for sales.
+   * Purchase & FIFO sale ledger entries (newest first), with batch allocations for sales.
+   * Supports offset pagination (legacy) and keyset pagination via before_id / next_cursor.
    */
   router.get('/ledger', async (req, res, next) => {
     try {
-      const productId = req.query.product_id ? String(req.query.product_id) : null;
-      const eventType = req.query.event_type ? String(req.query.event_type) : null;
-      const limit = req.query.limit !== undefined ? Number(req.query.limit) : 100;
-      const offset = req.query.offset !== undefined ? Number(req.query.offset) : 0;
-      const order = req.query.order ? String(req.query.order) : 'DESC';
-
-      const entries = await fifoService.getLedgerEvents({
-        productId,
-        eventType,
-        limit,
-        offset,
-        order,
+      const page = await fifoService.getLedgerPage({
+        productId: req.query.product_id ? String(req.query.product_id) : null,
+        eventType: req.query.event_type ? String(req.query.event_type) : null,
+        limit: req.query.limit !== undefined ? Number(req.query.limit) : 100,
+        offset: req.query.offset !== undefined ? Number(req.query.offset) : 0,
+        order: req.query.order ? String(req.query.order) : 'DESC',
+        beforeId: req.query.before_id !== undefined ? String(req.query.before_id) : null,
       });
 
-      const saleIds = entries
+      const saleIds = page.events
         .filter((e) => e.eventType === 'sale' && e.saleId !== null)
         .map((e) => e.saleId);
-
       const allocationsMap = await fifoService.getAllocationsBySaleIds(saleIds);
 
-      const formatted = entries.map((entry) =>
-        formatLedgerEntry(
-          entry,
-          entry.saleId ? allocationsMap.get(entry.saleId) || [] : []
-        )
+      const formatted = page.events.map((entry) =>
+        formatLedgerEntry(entry, entry.saleId ? allocationsMap.get(entry.saleId) || [] : [])
       );
 
       return res.json({
         events: formatted,
         count: formatted.length,
+        next_cursor: page.nextCursor,
       });
     } catch (error) {
       return next(error);
@@ -141,20 +157,170 @@ export function createInventoryRouter({
   });
 
   /**
+   * GET /api/products/:productId/batches
+   * All batches of a product (including depleted) in FIFO consumption order.
+   */
+  router.get('/products/:productId/batches', async (req, res, next) => {
+    try {
+      const product = await fifoService.getProduct(req.params.productId);
+      if (!product) {
+        throw new NotFoundError(`Product "${req.params.productId}" not found`, 'PRODUCT_NOT_FOUND');
+      }
+      const batches = await fifoService.getProductBatches(product.productId, { includeEmpty: true });
+      return res.json({
+        product_id: product.productId,
+        product_name: product.productName,
+        batches: batches.map((b) => ({
+          id: b.id,
+          event_id: b.eventId ?? null,
+          initial_quantity: b.initialQuantity,
+          remaining_quantity: b.remainingQuantity,
+          unit_price: b.unitPrice,
+          event_timestamp: b.eventTimestamp,
+          status: b.remainingQuantity > 0 ? 'active' : 'depleted',
+        })),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * GET /api/sales/:saleId
+   * Sale header with revenue/profit and the exact batches it consumed.
+   */
+  router.get('/sales/:saleId', async (req, res, next) => {
+    try {
+      if (!/^\d{1,15}$/.test(req.params.saleId) || Number(req.params.saleId) <= 0) {
+        throw new NotFoundError(`Sale "${req.params.saleId}" not found`, 'SALE_NOT_FOUND');
+      }
+      const detail = await fifoService.getSaleDetail(req.params.saleId);
+      if (!detail) {
+        throw new NotFoundError(`Sale "${req.params.saleId}" not found`, 'SALE_NOT_FOUND');
+      }
+      return res.json(detail);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * GET /api/metrics/summary
+   */
+  router.get('/metrics/summary', async (_req, res, next) => {
+    try {
+      return res.json(await fifoService.getMetricsSummary());
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * GET /api/metrics/timeseries?limit=200
+   */
+  router.get('/metrics/timeseries', async (req, res, next) => {
+    try {
+      return res.json(await fifoService.getMetricsTimeseries({ limit: req.query.limit ?? 200 }));
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * GET /api/rejected-events?limit=50
+   */
+  router.get('/rejected-events', async (req, res, next) => {
+    try {
+      return res.json(await rejectedEventsService.list({ limit: req.query.limit ?? 50 }));
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  /**
+   * GET /api/stream — Server-Sent Events notifying clients after each committed change.
+   */
+  let sseClients = 0;
+  router.get('/stream', (req, res) => {
+    if (sseClients >= MAX_SSE_CLIENTS) {
+      return res.status(503).json({ error: 'Too many open event streams', code: 'STREAM_CAPACITY' });
+    }
+    sseClients += 1;
+
+    res.status(200);
+    res.set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no', // disable nginx response buffering
+    });
+    res.flushHeaders();
+    req.socket.setTimeout(0);
+
+    const write = (chunk) => {
+      if (!res.writableEnded) res.write(chunk);
+    };
+    write('retry: 5000\n');
+    write(`event: ready\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
+
+    const unsubscribe = eventBus.subscribe((change) => {
+      write(`event: inventory\ndata: ${JSON.stringify(change)}\n\n`);
+    });
+    const ping = setInterval(() => write(': ping\n\n'), ssePingIntervalMs);
+    ping.unref?.();
+
+    let closed = false;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      sseClients -= 1;
+      clearInterval(ping);
+      unsubscribe();
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    return undefined;
+  });
+
+  /**
    * POST /api/events
-   * Direct event ingestion endpoint (useful for testing or HTTP producer fallback).
+   * Direct event ingestion endpoint (HTTP producer). Honours the Idempotency-Key header.
    */
   router.post('/events', async (req, res, next) => {
     try {
-      const result = await ingestionService.ingestInventoryEvent(req.body);
+      let payload = req.body;
+      const idempotencyKey = readIdempotencyKey(req);
+      if (
+        idempotencyKey &&
+        payload &&
+        typeof payload === 'object' &&
+        !Array.isArray(payload) &&
+        (payload.event_id === undefined || payload.event_id === null) &&
+        (payload.eventId === undefined || payload.eventId === null)
+      ) {
+        payload = { ...payload, event_id: idempotencyKey };
+      }
+
+      const result = await ingestionService.ingestInventoryEvent(payload);
       const statusCode = result.alreadyProcessed ? 200 : 201;
       return res.status(statusCode).json({
         status: result.alreadyProcessed ? 'duplicate' : 'processed',
+        duplicate: result.alreadyProcessed,
         already_processed: result.alreadyProcessed,
         event_type: result.eventType,
         result,
       });
-    } catch (error) {
+    } catch (rawError) {
+      const error = toDomainError(rawError);
+      // Idempotency conflicts are client retries gone wrong, not inventory events to inspect.
+      if (isDomainError(error) && error.code !== 'IDEMPOTENCY_CONFLICT') {
+        await rejectedEventsService.record({
+          source: 'http',
+          payload: req.body ?? null,
+          errorCode: error.code,
+          errorMessage: error.message,
+        });
+      }
       return next(error);
     }
   });
@@ -162,9 +328,9 @@ export function createInventoryRouter({
   async function ingestEventsBatch(events) {
     const results = [];
     for (const event of events) {
-      const ingested = await ingestionService.ingestInventoryEvent(event);
-      results.push(ingested);
+      results.push(await ingestionService.ingestInventoryEvent(event, { notify: false }));
     }
+    eventBus.publish({ type: 'simulation', productId: null });
     return results;
   }
 
@@ -189,9 +355,7 @@ export function createInventoryRouter({
             events,
           });
         } catch (kafkaErr) {
-          console.warn(
-            `[api/simulate] Kafka publish failed (${kafkaErr.message}); falling back to direct FIFO ingestion.`
-          );
+          req.log?.warn({ err: { message: kafkaErr.message } }, 'Kafka publish failed; falling back to direct ingestion');
           const results = await ingestEventsBatch(events);
           return res.status(201).json({
             status: 'processed',
@@ -204,7 +368,6 @@ export function createInventoryRouter({
       }
 
       const results = await ingestEventsBatch(events);
-
       return res.status(201).json({
         status: 'processed',
         mode: 'direct',
@@ -219,34 +382,5 @@ export function createInventoryRouter({
   router.post('/simulate', handleSimulate);
   router.post('/events/simulate', handleSimulate);
 
-  /**
-   * Router-level error mapping for domain and validation errors.
-   */
-  router.use((error, _req, res, _next) => {
-    if (error instanceof ValidationError) {
-      return res.status(error.statusCode).json({
-        error: error.message,
-        code: error.code,
-        details: error.details,
-      });
-    }
-
-    if (error instanceof InsufficientStockError) {
-      return res.status(error.statusCode).json({
-        error: error.message,
-        code: error.code,
-        product_id: error.productId,
-        requested_quantity: error.requestedQuantity,
-        available_quantity: error.availableQuantity,
-      });
-    }
-
-    console.error('[api] Unhandled error:', error);
-    return res.status(500).json({
-      error: 'Internal server error',
-    });
-  });
-
   return router;
 }
-

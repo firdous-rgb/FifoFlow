@@ -2,7 +2,13 @@ import { env } from './config/env.js';
 import { ensureDatabaseReady } from './db/init.js';
 import { closePool } from './db/pool.js';
 import { startKafkaConsumer } from './kafka/consumer.js';
+import { disconnectSharedProducer } from './kafka/client.js';
+import { logger } from './lib/logger.js';
 import { createApp } from './app.js';
+
+if (env.basicAuthUsingDefaults) {
+  logger.warn('BASIC_AUTH_USER/BASIC_AUTH_PASS not set; using development defaults (refused in production).');
+}
 
 const schemaState = {
   ready: false,
@@ -22,9 +28,7 @@ async function initializeSchemaAndKafka() {
     schemaState.ready = true;
     schemaState.status = 'ready';
     schemaState.error = null;
-    console.log(
-      `[db:init] Schema verified (${verification.existingTables.join(', ')}).`
-    );
+    logger.info({ tables: verification.existingTables }, 'Database schema verified');
 
     if (!kafkaConsumer && !shuttingDown) {
       kafkaConsumer = startKafkaConsumer();
@@ -33,9 +37,7 @@ async function initializeSchemaAndKafka() {
     schemaState.ready = false;
     schemaState.status = 'error';
     schemaState.error = error.message;
-    console.error(
-      `[db:init] Startup schema initialization failed: ${error.message}. Retrying in 10s...`
-    );
+    logger.error({ err: { message: error.message } }, 'Startup schema initialization failed; retrying in 10s');
 
     if (!shuttingDown && !retryTimer) {
       retryTimer = setTimeout(() => {
@@ -67,7 +69,7 @@ const app = createApp({
 });
 
 const server = app.listen(env.port, () => {
-  console.log(`[server] FifoFlow backend listening on port ${env.port}`);
+  logger.info({ port: env.port }, 'FifoFlow backend listening');
 });
 
 async function shutdown(signal) {
@@ -76,10 +78,14 @@ async function shutdown(signal) {
     clearTimeout(retryTimer);
     retryTimer = null;
   }
-  console.log(`[server] Received ${signal}. Shutting down gracefully...`);
+  logger.info({ signal }, 'Shutting down gracefully');
   if (kafkaConsumer) {
     await kafkaConsumer.stop();
   }
+  await disconnectSharedProducer();
+  // SSE connections are long-lived: stop accepting and close idle/streaming sockets.
+  server.closeIdleConnections?.();
+  setTimeout(() => server.closeAllConnections?.(), 5000).unref();
   server.close(async () => {
     await closePool();
     process.exit(0);
