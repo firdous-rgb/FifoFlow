@@ -1,126 +1,121 @@
-import { formatCurrency, formatQuantity } from '../utils/format.js';
+import { ChevronRight, Play, Search } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { formatMoney, formatQuantity, formatUnitCost } from '../utils/format.js';
+import { BoxesIllustration, EmptyState, ErrorState, Panel, SkeletonRows } from './ui.jsx';
 
-export default function StockOverview({
-  products = [],
-  summary = { total_products: 0, total_units: 0, total_inventory_cost: 0 },
-  selectedProductId = '',
-  onSelectProduct,
-  loading = false,
-}) {
-  const portfolioAvgCost =
-    summary.total_units > 0 ? summary.total_inventory_cost / summary.total_units : 0;
+export default function StockOverview({ products, loading, error, onRetry, onOpenProduct, onSimulate }) {
+  const [query, setQuery] = useState('');
+  const list = products || [];
+  const totalValue = list.reduce((n, p) => n + Number(p.total_inventory_cost || 0), 0) || 1;
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const rows = q
+      ? list.filter((p) => p.product_id.toLowerCase().includes(q) || (p.product_name || '').toLowerCase().includes(q))
+      : list;
+    return [...rows].sort((a, b) => Number(b.total_inventory_cost) - Number(a.total_inventory_cost));
+  }, [list, query]);
 
   return (
-    <section className="section-stack" aria-label="Product Stock Overview">
-      <div className="kpi-grid">
-        <article className="kpi-card">
-          <span className="kpi-label">Tracked Products</span>
-          <strong className="kpi-value tabular">{formatQuantity(summary.total_products)}</strong>
-          <span className="kpi-sub">Active SKUs in catalog</span>
-        </article>
-
-        <article className="kpi-card">
-          <span className="kpi-label">Total Units in Stock</span>
-          <strong className="kpi-value tabular">{formatQuantity(summary.total_units)}</strong>
-          <span className="kpi-sub">Across remaining FIFO batches</span>
-        </article>
-
-        <article className="kpi-card kpi-card-accent">
-          <span className="kpi-label">Total Inventory Cost</span>
-          <strong className="kpi-value tabular">
-            {formatCurrency(summary.total_inventory_cost)}
-          </strong>
-          <span className="kpi-sub">Remaining batch valuation</span>
-        </article>
-
-        <article className="kpi-card">
-          <span className="kpi-label">Portfolio Avg Cost / Unit</span>
-          <strong className="kpi-value tabular">{formatCurrency(portfolioAvgCost)}</strong>
-          <span className="kpi-sub">Weighted across on-hand stock</span>
-        </article>
-      </div>
-
-      <div className="panel">
-        <div className="panel-header">
-          <div>
-            <h2>Product Stock Overview</h2>
-            <p className="panel-subtitle">
-              Real-time valuation derived from unconsumed FIFO batches. Click a row to filter the
-              ledger.
-            </p>
-          </div>
-          {selectedProductId && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => onSelectProduct('')}
-            >
-              Clear Filter ({selectedProductId})
+    <Panel
+      id="products" info="Per product: Batches = purchase lots that still have stock; On hand = units left; Avg cost = inventory value ÷ units; Value = remaining qty × each batch’s purchase price. The bar shows the product’s share of total inventory value. Click a row to see its batch queue."
+      title="Products"
+      subtitle="Valued from unconsumed FIFO batches. Select a product to inspect its batch queue."
+      actions={
+        list.length > 0 && (
+          <label className="search">
+            <Search size={14} aria-hidden="true" />
+            <span className="sr-only">Search products</span>
+            <input
+              type="search"
+              placeholder="Search SKU or name"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+        )
+      }
+      bodyClassName="flush"
+    >
+      {error && !list.length ? (
+        <ErrorState message={error} onRetry={onRetry} />
+      ) : loading && !list.length ? (
+        <SkeletonRows rows={4} cols={5} />
+      ) : !list.length ? (
+        <EmptyState
+          illustration={<BoxesIllustration />}
+          title="No inventory yet"
+          action={
+            <button type="button" className="btn btn-primary" onClick={onSimulate}>
+              <Play size={14} aria-hidden="true" /> Run simulation
             </button>
-          )}
-        </div>
-
-        {loading && products.length === 0 ? (
-          <div className="empty-state">Loading product inventory…</div>
-        ) : products.length === 0 ? (
-          <div className="empty-state">
-            No products in inventory yet. Click <strong>Simulate Kafka Events</strong> above or
-            record a purchase event to populate stock.
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Product ID</th>
-                  <th>Product Name</th>
-                  <th className="num">Active Batches</th>
-                  <th className="num">Current Quantity</th>
-                  <th className="num">Total Inventory Cost</th>
-                  <th className="num">Average Cost / Unit</th>
-                </tr>
-              </thead>
-              <tbody>
-                {products.map((item) => {
-                  const isSelected = selectedProductId === item.product_id;
-                  return (
-                    <tr
-                      key={item.product_id}
-                      className={`clickable-row ${isSelected ? 'row-selected' : ''}`}
-                      onClick={() =>
-                        onSelectProduct(isSelected ? '' : item.product_id)
-                      }
-                      title="Click to filter transaction ledger by this product"
-                    >
-                      <td>
-                        <code className="sku-code">{item.product_id}</code>
-                      </td>
-                      <td>{item.product_name || 'Unnamed Product'}</td>
-                      <td className="num tabular">{formatQuantity(item.active_batch_count)}</td>
-                      <td className="num tabular">
-                        <span
-                          className={`qty-pill ${
-                            item.current_quantity === 0 ? 'qty-zero' : 'qty-ok'
-                          }`}
-                        >
-                          {formatQuantity(item.current_quantity)}
+          }
+        >
+          Generate a realistic burst of purchases and sales, or record a purchase from the event console.
+        </EmptyState>
+      ) : (
+        <div className="table-scroll">
+          <table className="table table-products">
+            <thead>
+              <tr>
+                <th scope="col">Product</th>
+                <th scope="col" className="r">Batches</th>
+                <th scope="col" className="r">On hand</th>
+                <th scope="col" className="r">Avg cost</th>
+                <th scope="col" className="r">Value</th>
+                <th scope="col" className="share-col">
+                  <span className="sr-only">Share of inventory value</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((p) => {
+                const share = (Number(p.total_inventory_cost) / totalValue) * 100;
+                return (
+                  <tr key={p.product_id} className="row-link-host">
+                    <td data-label="Product">
+                      <button
+                        type="button"
+                        className="row-link"
+                        onClick={() => onOpenProduct(p.product_id)}
+                        aria-label={`Open FIFO batches for ${p.product_id} ${p.product_name || ''}`}
+                      >
+                        <span className="sku">{p.product_id}</span>
+                        <span className="row-name">{p.product_name || 'Unnamed product'}</span>
+                      </button>
+                    </td>
+                    <td data-label="Batches" className="r num">{formatQuantity(p.active_batch_count)}</td>
+                    <td data-label="On hand" className="r num">
+                      {Number(p.current_quantity) === 0 ? (
+                        <span className="tag tag-warn">Out</span>
+                      ) : (
+                        formatQuantity(p.current_quantity)
+                      )}
+                    </td>
+                    <td data-label="Avg cost" className="r num muted-num">
+                      {Number(p.current_quantity) ? formatUnitCost(p.average_cost_per_unit) : '—'}
+                    </td>
+                    <td data-label="Value" className="r num strong">{formatMoney(p.total_inventory_cost)}</td>
+                    <td className="share-col" aria-hidden="true">
+                      <span className="share">
+                        <span className="share-bar">
+                          <span style={{ width: `${share}%` }} />
                         </span>
-                      </td>
-                      <td className="num tabular strong">
-                        {formatCurrency(item.total_inventory_cost)}
-                      </td>
-                      <td className="num tabular">
-                        {formatCurrency(item.average_cost_per_unit)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-    </section>
+                        <ChevronRight size={14} className="row-chevron" />
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+              {!filtered.length && (
+                <tr>
+                  <td colSpan={6} className="muted center">No products match “{query}”.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Panel>
   );
 }
-

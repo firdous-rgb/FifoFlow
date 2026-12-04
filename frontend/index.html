@@ -3,7 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FifoFlow — FIFO Inventory Management</title>
+    <title>FifoFlow — First in. First out. Always in flow.</title>
+    <meta name="description" content="Real-time FIFO inventory costing dashboard" />
+    <meta name="theme-color" content="#0b1020" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      // Apply the saved / system theme before first paint to avoid a light flash in dark mode.
+      (function () {
+        var t = null;
+        try { t = localStorage.getItem('fifoflow_theme'); } catch (e) {}
+        if (t !== 'light' && t !== 'dark') {
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = t;
+        document.documentElement.style.colorScheme = t;
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,193 +1,187 @@
+import clsx from 'clsx';
+import { ChevronRight, Play, RefreshCw } from 'lucide-react';
 import { Fragment, useState } from 'react';
-import { formatCurrency, formatQuantity, formatTimestamp } from '../utils/format.js';
+import { formatMoney, formatQuantity, formatTimestamp, formatUnitCost } from '../utils/format.js';
+import { SaleDetail } from './ConsumptionStrip.jsx';
+import { BoxesIllustration, EmptyState, ErrorState, Panel, Segmented, SkeletonRows, Spinner, TypeBadge } from './ui.jsx';
+
+const TYPE_OPTIONS = [
+  { value: 'all', label: 'All' },
+  { value: 'purchase', label: 'Purchases' },
+  { value: 'sale', label: 'Sales' },
+];
 
 export default function TransactionLedger({
-  events = [],
-  productOptions = [],
-  productFilter = '',
-  eventTypeFilter = 'all',
-  limit = 50,
+  token,
+  ledger,
+  productOptions,
+  productFilter,
+  eventTypeFilter,
   onProductFilterChange,
   onEventTypeFilterChange,
-  onLimitChange,
-  onRefresh,
-  loading = false,
+  onSimulate,
 }) {
-  const [expandedIds, setExpandedIds] = useState(() => new Set());
+  const { rows, status, error, hasMore, loadingMore, loadMore, freshIds, refresh } = ledger;
+  const [expanded, setExpanded] = useState(() => new Set());
+  const filtered = productFilter || eventTypeFilter !== 'all';
 
-  function toggleExpand(id) {
-    setExpandedIds((prev) => {
+  const toggle = (id) =>
+    setExpanded((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
-  }
 
   return (
-    <section className="panel" aria-label="Transaction Ledger">
-      <div className="panel-header panel-header-wrap">
-        <div>
-          <h2>Transaction Ledger</h2>
-          <p className="panel-subtitle">
-            Chronological purchases &amp; FIFO sales with batch-level cost allocations.
-          </p>
-        </div>
-
-        <div className="filter-bar">
-          <div className="segmented" role="group" aria-label="Filter by event type">
-            {[
-              { id: 'all', label: 'All' },
-              { id: 'purchase', label: 'Purchases' },
-              { id: 'sale', label: 'Sales' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                className={`seg-btn ${eventTypeFilter === tab.id ? 'active' : ''}`}
-                onClick={() => onEventTypeFilterChange(tab.id)}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          <select
-            aria-label="Filter by Product ID"
-            className="select-input"
-            value={productFilter}
-            onChange={(e) => onProductFilterChange(e.target.value)}
-          >
-            <option value="">All Products</option>
-            {productOptions.map((pid) => (
-              <option key={pid} value={pid}>
-                {pid}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Ledger row limit"
-            className="select-input"
-            value={limit}
-            onChange={(e) => onLimitChange(Number(e.target.value))}
-          >
-            <option value={25}>Last 25</option>
-            <option value={50}>Last 50</option>
-            <option value={100}>Last 100</option>
-          </select>
-
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={onRefresh}
-            disabled={loading}
-          >
-            {loading ? 'Refreshing…' : 'Refresh'}
+    <Panel
+      id="ledger" info="Time-ordered list of every purchase and sale. For a sale, Total cost is the FIFO cost: units are taken from the oldest batches first. Expand a sale to see each batch used, units taken and the price per unit."
+      title="Ledger"
+      subtitle="Every purchase and FIFO sale, newest first. Expand a sale to see which batches it consumed."
+      bodyClassName="flush"
+      actions={
+        <div className="filters">
+          <Segmented label="Filter by event type" options={TYPE_OPTIONS} value={eventTypeFilter} onChange={onEventTypeFilterChange} />
+          <label className="select-wrap">
+            <span className="sr-only">Filter by product</span>
+            <select value={productFilter} onChange={(e) => onProductFilterChange(e.target.value)}>
+              <option value="">All products</option>
+              {productOptions.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.id}
+                  {p.name ? ` — ${p.name}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className="icon-btn" onClick={() => refresh()} aria-label="Refresh ledger" title="Refresh ledger">
+            <RefreshCw size={14} />
           </button>
         </div>
-      </div>
-
-      {loading && events.length === 0 ? (
-        <div className="empty-state">Loading transaction ledger…</div>
-      ) : events.length === 0 ? (
-        <div className="empty-state">
-          No ledger transactions match the current filters.
-        </div>
+      }
+    >
+      {status === 'error' ? (
+        <ErrorState message={error} onRetry={() => refresh({ reset: true })} />
+      ) : status === 'loading' ? (
+        <SkeletonRows rows={6} cols={6} />
+      ) : rows.length === 0 ? (
+        filtered ? (
+          <EmptyState title="No matching transactions">
+            Nothing matches these filters yet.{' '}
+            <button type="button" className="link" onClick={() => { onProductFilterChange(''); onEventTypeFilterChange('all'); }}>
+              Clear filters
+            </button>
+          </EmptyState>
+        ) : (
+          <EmptyState
+            illustration={<BoxesIllustration />}
+            title="The ledger is empty"
+            action={
+              <button type="button" className="btn btn-primary" onClick={onSimulate}>
+                <Play size={14} aria-hidden="true" /> Run simulation
+              </button>
+            }
+          >
+            Events appear here the moment they are committed.
+          </EmptyState>
+        )
       ) : (
-        <div className="table-wrap">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Timestamp</th>
-                <th>Type</th>
-                <th>Product</th>
-                <th className="num">Quantity</th>
-                <th className="num">Unit / Avg FIFO Cost</th>
-                <th className="num">Total Cost</th>
-                <th>Batch / FIFO Breakdown</th>
-              </tr>
-            </thead>
-            <tbody>
-              {events.map((entry) => {
-                const isSale = entry.event_type === 'sale';
-                const allocations = entry.allocations || [];
-                const hasAllocations = isSale && allocations.length > 0;
-                const isExpanded = expandedIds.has(entry.id);
-
-                return (
-                  <Fragment key={entry.id}>
-                    <tr>
-                      <td className="timestamp-cell">{formatTimestamp(entry.event_timestamp)}</td>
-                      <td>
-                        <span
-                          className={`type-badge ${
-                            isSale ? 'type-sale' : 'type-purchase'
-                          }`}
-                        >
-                          {isSale ? 'SALE (FIFO)' : 'PURCHASE'}
-                        </span>
-                      </td>
-                      <td>
-                        <div className="product-cell">
-                          <code className="sku-code">{entry.product_id}</code>
-                          {entry.product_name && (
-                            <span className="product-name-sub">{entry.product_name}</span>
+        <>
+          <div className="table-scroll">
+            <table className="table table-ledger">
+              <thead>
+                <tr>
+                  <th scope="col" className="exp-col"><span className="sr-only">Details</span></th>
+                  <th scope="col">Time</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Product</th>
+                  <th scope="col" className="r">Qty</th>
+                  <th scope="col" className="r">Unit cost</th>
+                  <th scope="col" className="r">Total cost</th>
+                  <th scope="col" className="r">Revenue</th>
+                  <th scope="col" className="r">Profit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((e) => {
+                  const isSale = e.event_type === 'sale';
+                  const canExpand = isSale && (e.allocations?.length || 0) > 0;
+                  const open = expanded.has(e.id);
+                  const detailId = `sale-detail-${e.id}`;
+                  return (
+                    <Fragment key={e.id}>
+                      <tr
+                        className={clsx('ledger-row', freshIds.has(e.id) && 'is-fresh', open && 'is-open', canExpand && 'is-expandable')}
+                        onClick={canExpand ? () => toggle(e.id) : undefined}
+                      >
+                        <td className="exp-col">
+                          {canExpand ? (
+                            <button
+                              type="button"
+                              className="expander"
+                              aria-expanded={open}
+                              aria-controls={detailId}
+                              aria-label={`${open ? 'Hide' : 'Show'} FIFO breakdown for sale of ${e.quantity} ${e.product_id}`}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                toggle(e.id);
+                              }}
+                            >
+                              <ChevronRight size={14} />
+                            </button>
+                          ) : (
+                            <span className="batch-dot" aria-hidden="true" />
                           )}
-                        </div>
-                      </td>
-                      <td className="num tabular">{formatQuantity(entry.quantity)}</td>
-                      <td className="num tabular">{formatCurrency(entry.unit_cost)}</td>
-                      <td className="num tabular strong">{formatCurrency(entry.total_cost)}</td>
-                      <td>
-                        {!isSale ? (
-                          <span className="batch-tag">Batch #{entry.batch_id}</span>
-                        ) : hasAllocations ? (
-                          <button
-                            type="button"
-                            className="btn-link"
-                            onClick={() => toggleExpand(entry.id)}
-                          >
-                            {isExpanded ? 'Hide' : 'View'} {allocations.length}{' '}
-                            {allocations.length === 1 ? 'batch' : 'batches'}
-                          </button>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
-                    </tr>
-
-                    {hasAllocations && isExpanded && (
-                      <tr className="allocation-row">
-                        <td colSpan={7}>
-                          <div className="allocation-box">
-                            <span className="allocation-title">
-                              FIFO Batch Consumption for Sale #{entry.sale_id}:
-                            </span>
-                            <div className="allocation-chips">
-                              {allocations.map((alloc) => (
-                                <span key={alloc.id} className="allocation-chip tabular">
-                                  Batch #{alloc.batch_id}: {formatQuantity(alloc.quantity_used)}{' '}
-                                  units &times; {formatCurrency(alloc.unit_price)} ={' '}
-                                  <strong>{formatCurrency(alloc.line_cost)}</strong>
-                                </span>
-                              ))}
-                            </div>
-                          </div>
+                        </td>
+                        <td className="time" data-label="Time">{formatTimestamp(e.event_timestamp)}</td>
+                        <td data-label="Type"><TypeBadge type={e.event_type} /></td>
+                        <td className="prod" data-label="Product">
+                          <span className="sku">{e.product_id}</span>
+                          <span className="row-name">{e.product_name}</span>
+                        </td>
+                        <td className={clsx('r num qty', isSale ? 'txt-sale' : 'txt-purchase')} data-label="Qty">
+                          {isSale ? '−' : '+'}
+                          {formatQuantity(e.quantity)}
+                        </td>
+                        <td className="r num muted-num" data-label={isSale ? 'Avg FIFO cost' : 'Unit cost'}>
+                          {formatUnitCost(e.unit_cost)}
+                        </td>
+                        <td className="r num strong" data-label="Total cost">{formatMoney(e.total_cost)}</td>
+                        <td className="r num" data-label="Revenue">
+                          {isSale ? formatMoney(e.revenue) : <span className="muted">Batch #{e.batch_id}</span>}
+                        </td>
+                        <td
+                          className={clsx('r num', isSale && e.gross_profit != null && (e.gross_profit >= 0 ? 'txt-purchase' : 'txt-danger'))}
+                          data-label="Profit"
+                        >
+                          {isSale ? formatMoney(e.gross_profit) : ''}
                         </td>
                       </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      {canExpand && open && (
+                        <tr className="detail-row" id={detailId}>
+                          <td colSpan={9}>
+                            <SaleDetail token={token} entry={e} />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <footer className="ledger-foot">
+            <span className="muted">
+              Showing <span className="num">{formatQuantity(rows.length)}</span> {rows.length === 1 ? 'event' : 'events'}
+            </span>
+            {hasMore && (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore && <Spinner size={13} />} Load more
+              </button>
+            )}
+          </footer>
+        </>
       )}
-    </section>
+    </Panel>
   );
 }
-
